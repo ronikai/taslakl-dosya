@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Batman - Gotham Sieferi</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{width:100%;height:100%;background:#0c0c0e;overflow:hidden;
+    font-family:Verdana,Geneva,Tahoma,sans-serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{background:#2a2a2e;box-shadow:0 0 60px rgba(40,40,60,.4);
+    border:2px solid #1a1a1c;max-width:100%;max-height:100%;cursor:crosshair;}
+  #hint{position:fixed;bottom:8px;left:0;right:0;text-align:center;
+    color:#6b6b73;font-size:12px;pointer-events:none;user-select:none;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="900" height="700"></canvas>
+</div>
+<div id="hint">WASD hareket &nbsp;|&nbsp; FARE / L: ates &nbsp;|&nbsp; SPACE: seri ates (3sn) &nbsp;|&nbsp; ESC: menu</div>
+
+<script>
+"use strict";
+// ============================================================================
+// BATMAN - GOTHAM KUSATMASI (usten bakisli)
+// ============================================================================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+
+// Tus + fare girisleri
+const keys = {};
+const mouse = { x: W/2, y: H/2, down: false };
+window.addEventListener("keydown", e => {
+  keys[e.code] = true;
+  if (["Space","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.code))
+    e.preventDefault();
+  if (e.code === "Escape") game.toggleMenu();
+});
+window.addEventListener("keyup", e => { keys[e.code] = false; });
+canvas.addEventListener("mousemove", e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+});
+canvas.addEventListener("mousedown", e => { if (e.button===0) mouse.down = true; });
+window.addEventListener("mouseup", e => { if (e.button===0) mouse.down = false; });
+
+// Ayarlar
+const PLAYER_SPEED = 3.2;
+const BULLET_SPEED = 9;
+const FIRE_COOLDOWN = 18;      // normal ates frames
+const RAPID_FIRE_CD = 4;       // seri ates frames
+const RAPID_DURATION = 180;    // 3 saniye (60fps * 3)
+const RAPID_RECHARGE = 600;    // 10 sn bekleme
+const SPAWN_INTERVAL = 80;
+
+function clamp(v,lo,hi){ return Math.max(lo, Math.min(hi, v)); }
+function dist(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return Math.hypot(dx,dy); }
+function ang(a,b){ return Math.atan2(b.y-a.y, b.x-a.x); }
+
+// ============================================================================
+// BATMAN ÇIZIMI (usten bakisli - fareye donek)
+// ============================================================================
+function drawBatman(x, y, facing, walk, time){
+  ctx.save(); ctx.translate(x, y); ctx.rotate(facing);
+  // Gölge
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.beginPath(); ctx.ellipse(0, 4, 16, 11, 0, 0, Math.PI*2); ctx.fill();
+  // Cape (arkada kuyruk gibi)
+  const capeW = Math.sin(walk*Math.PI*2)*3;
+  ctx.fillStyle = "#161620";
+  ctx.beginPath();
+  ctx.moveTo(-6, -10); ctx.lineTo(-18-capeW, -2); ctx.lineTo(-20-capeW, 6);
+  ctx.lineTo(-16, 12); ctx.lineTo(2, 14); ctx.closePath(); ctx.fill();
+  // Gövde (siyah gri zirh)
+  ctx.fillStyle = "#2c2c34";
+  ctx.beginPath(); ctx.ellipse(0, 0, 13, 15, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = "#3a3a44";
+  ctx.beginPath(); ctx.ellipse(-3, -3, 8, 10, 0, 0, Math.PI*2); ctx.fill();
+  // Yarasa isareti (sari)
+  ctx.fillStyle = "#e8c44a";
+  ctx.beginPath();
+  ctx.moveTo(-2, -6); ctx.lineTo(-7, -2); ctx.lineTo(-4, 0);
+  ctx.lineTo(-7, 3); ctx.lineTo(-2, 1); ctx.lineTo(0, 5);
+  ctx.lineTo(2, 1); ctx.lineTo(7, 3); ctx.lineTo(4, 0);
+  ctx.lineTo(7, -2); ctx.lineTo(2, -6); ctx.closePath(); ctx.fill();
+  // Kafa (maske)
+  ctx.fillStyle = "#1c1c24";
+  ctx.beginPath(); ctx.arc(6, 0, 7, 0, Math.PI*2); ctx.fill();
+  // Kulaklar (batman maskesi)
+  ctx.beginPath();
+  ctx.moveTo(4, -6); ctx.lineTo(3, -10); ctx.lineTo(6, -6);
+  ctx.moveTo(8, -6); ctx.lineTo(9, -10); ctx.lineTo(10, -6); ctx.fill();
+  // Beyaz gözler
+  ctx.fillStyle = "#eef0f2";
+  ctx.fillRect(6, -3, 3, 2); ctx.fillRect(9, -3, 3, 2);
+  ctx.restore();
+}
+
+// ============================================================================
+// MERMi
+// ============================================================================
+class Bullet {
+  constructor(x,y,ang,rapid){
+    this.x=x; this.y=y; this.rapid=rapid;
+    this.vx=Math.cos(ang)*BULLET_SPEED; this.vy=Math.sin(ang)*BULLET_SPEED;
+    this.life=70; this.dead=false; this.r=rapid?4:3;
+  }
+  update(){
+    this.x+=this.vx; this.y+=this.vy; this.life--;
+    if (this.life<=0 || this.x<-10 || this.x>W+10 || this.y<-10 || this.y>H+10)
+      this.dead=true;
+  }
+  draw(){
+    ctx.save();
+    ctx.shadowColor = this.rapid ? "rgba(255,180,40,0.9)" : "rgba(120,200,255,0.8)";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = this.rapid ? "#ffcc44" : "#9ad7ff";
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(this.x - this.vx*0.3, this.y - this.vy*0.3, this.r*0.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+// ============================================================================
+// DÜSMAN - JOKER (yesil saç, mor takim, Batman'e dogru yürür)
+// ============================================================================
+class Joker {
+  constructor(x,y){
+    this.x=x; this.y=y; this.r=14; this.hp=2; this.speed=1.3;
+    this.type="joker"; this.dead=false; this.hitT=0; this.phase=Math.random()*6;
+  }
+  update(p){
+    const a = ang(this, p);
+    this.x += Math.cos(a)*this.speed;
+    this.y += Math.sin(a)*this.speed;
+    if (this.hitT>0) this.hitT--;
+  }
+  draw(time){
+    const wob = Math.sin(time*0.01 + this.phase)*2;
+    ctx.save(); ctx.translate(this.x, this.y+wob*0.3);
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath(); ctx.ellipse(0, 6, 13, 8, 0, 0, Math.PI*2); ctx.fill();
+    // Govde (mor takim)
+    ctx.fillStyle = this.hitT>0 ? "#ffffff" : "#6a3a8a";
+    ctx.beginPath(); ctx.ellipse(0, 0, 12, 14, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = this.hitT>0 ? "#ffffff" : "#4a2a6a";
+    ctx.fillRect(-12, -2, 24, 4);
+    // Kafa (beyaz)
+    ctx.fillStyle = this.hitT>0 ? "#ffaaaa" : "#dcd0c0";
+    ctx.beginPath(); ctx.arc(0, -9, 9, 0, Math.PI*2); ctx.fill();
+    // Yesil sac
+    ctx.fillStyle = "#3aaa4a";
+    ctx.beginPath(); ctx.arc(0, -13, 8, Math.PI, 0); ctx.fill();
+    ctx.fillRect(-8, -13, 3, 5); ctx.fillRect(5, -13, 3, 5);
+    // Kirmizi gulümseme
+    ctx.strokeStyle = "#c0202a"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, -7, 5, 0.1, Math.PI-0.1); ctx.stroke();
+    // Gözler
+    ctx.fillStyle = "#1a1a1a"; ctx.fillRect(-5, -11, 2, 2); ctx.fillRect(3, -11, 2, 2);
+    ctx.restore();
+  }
+}
+
+// ============================================================================
+// DÜSMAN - HARLEY QUINN (kirmizi-mavi takim, daha hizli, zikzak yürür)
+// ============================================================================
+class Harley {
+  constructor(x,y){
+    this.x=x; this.y=y; this.r=13; this.hp=1; this.speed=1.9;
+    this.type="harley"; this.dead=false; this.hitT=0; this.phase=Math.random()*6;
+    this.zigT=Math.random()*100;
+  }
+  update(p){
+    const a = ang(this, p);
+    this.zigT += 0.15;
+    const off = Math.sin(this.zigT)*0.7; // zikzak
+    this.x += Math.cos(a+off)*this.speed;
+    this.y += Math.sin(a+off)*this.speed;
+    if (this.hitT>0) this.hitT--;
+  }
+  draw(time){
+    const wob = Math.sin(time*0.012 + this.phase)*2;
+    ctx.save(); ctx.translate(this.x, this.y+wob*0.3);
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath(); ctx.ellipse(0, 6, 12, 8, 0, 0, Math.PI*2); ctx.fill();
+    // Govde (kirmizi-mavi iki renk)
+    ctx.fillStyle = this.hitT>0 ? "#ffffff" : "#c0283a";
+    ctx.beginPath(); ctx.arc(0, 0, 12, Math.PI/2, Math.PI*1.5); ctx.fill();
+    ctx.fillStyle = this.hitT>0 ? "#ffffff" : "#2a4a9a";
+    ctx.beginPath(); ctx.arc(0, 0, 12, -Math.PI/2, Math.PI/2); ctx.fill();
+    // Kafa (beyaz)
+    ctx.fillStyle = this.hitT>0 ? "#ffaaaa" : "#e8dccc";
+    ctx.beginPath(); ctx.arc(0, -9, 8, 0, Math.PI*2); ctx.fill();
+    // Maske (kirmizi-mavi)
+    ctx.fillStyle = "#c0283a"; ctx.fillRect(-7, -12, 7, 4);
+    ctx.fillStyle = "#2a4a9a"; ctx.fillRect(0, -12, 7, 4);
+    // At kuyrugu
+    ctx.fillStyle = "#d24a6a";
+    ctx.beginPath(); ctx.arc(6, -12, 4, 0, Math.PI*2); ctx.fill();
+    // Gözler
+    ctx.fillStyle = "#1a1a1a"; ctx.fillRect(-4, -10, 2, 2); ctx.fillRect(2, -10, 2, 2);
+    ctx.restore();
+  }
+}
+
+// Particle (patlama / kan efekti)
+class Particle {
+  constructor(x,y,col){
+    this.x=x; this.y=y; const a=Math.random()*Math.PI*2, s=1+Math.random()*4;
+    this.vx=Math.cos(a)*s; this.vy=Math.sin(a)*s; this.life=20+Math.random()*15;
+    this.col=col; this.r=1+Math.random()*3;
+  }
+  update(){ this.x+=this.vx; this.y+=this.vy; this.vx*=0.92; this.vy*=0.92; this.life--; }
+  draw(){ ctx.fillStyle=this.col; ctx.globalAlpha=Math.max(0,this.life/35);
+    ctx.beginPath(); ctx.arc(this.x,this.y,this.r,0,Math.PI*2); ctx.fill();
+    ctx.globalAlpha=1; }
+}
+// ============================================================================
+// BATMAN (oyuncu)
+// ============================================================================
+class Batman {
+  constructor(x,y){
+    this.x=x; this.y=y; this.r=14;
+    this.hp=5; this.maxHp=5; this.facing=0; this.walkPhase=0;
+    this.fireCd=0; this.invuln=0;
+    this.rapidT=0; this.rapidRecharge=0; // seri ates suresi / bekleme
+    this.alive=true;
+  }
+  update(){
+    // Hareket
+    let dx=0, dy=0;
+    if (keys["KeyW"]||keys["ArrowUp"]) dy-=1;
+    if (keys["KeyS"]||keys["ArrowDown"]) dy+=1;
+    if (keys["KeyA"]||keys["ArrowLeft"]) dx-=1;
+    if (keys["KeyD"]||keys["ArrowRight"]) dx+=1;
+    if (dx||dy){
+      const l=Math.hypot(dx,dy); dx/=l; dy/=l;
+      this.x=clamp(this.x+dx*PLAYER_SPEED, this.r, W-this.r);
+      this.y=clamp(this.y+dy*PLAYER_SPEED, this.r, H-this.r);
+      this.walkPhase=(this.walkPhase+0.12)%1;
+    } else this.walkPhase=lerp0(this.walkPhase,0,0.2);
+    // Fareye bak
+    this.facing = Math.atan2(mouse.y-this.y, mouse.x-this.x);
+    // Seri ates modu aktivasyonu
+    if (keys["Space"] && this.rapidT<=0 && this.rapidRecharge<=0){
+      this.rapidT = RAPID_DURATION;
+    }
+    if (this.rapidT>0){ this.rapidT--; if (this.rapidT===0) this.rapidRecharge=RAPID_RECHARGE; }
+    else if (this.rapidRecharge>0) this.rapidRecharge--;
+    // Ates etme - fare VEYA L
+    if (this.fireCd>0) this.fireCd--;
+    const wantFire = mouse.down || keys["KeyL"];
+    if (wantFire && this.fireCd<=0){
+      const rapid = this.rapidT>0;
+      game.bullets.push(new Bullet(this.x, this.y, this.facing, rapid));
+      this.fireCd = rapid ? RAPID_FIRE_CD : FIRE_COOLDOWN;
+    }
+    if (this.invuln>0) this.invuln--;
+  }
+  hurt(){
+    if (this.invuln>0) return;
+    this.hp--; this.invuln=60;
+    if (this.hp<=0) this.alive=false;
+  }
+  draw(time){
+    if (this.invuln>0 && Math.floor(this.invuln/4)%2===0) return; // yanip son
+    drawBatman(this.x, this.y, this.facing, this.walkPhase, time);
+  }
+}
+function lerp0(a,b,t){ return a+(b-a)*t; }
+
+// Düsman mermisi (Joker'den atilan)
+class EnemyBullet {
+  constructor(x,y,ang){
+    this.x=x; this.y=y; this.r=4;
+    this.vx=Math.cos(ang)*4.5; this.vy=Math.sin(ang)*4.5;
+    this.life=120; this.dead=false;
+  }
+  update(){ this.x+=this.vx; this.y+=this.vy; this.life--;
+    if (this.life<=0||this.x<-10||this.x>W+10||this.y<-10||this.y>H+10) this.dead=true; }
+  draw(){ ctx.save(); ctx.shadowColor="rgba(220,60,180,0.8)"; ctx.shadowBlur=8;
+    ctx.fillStyle="#e840b0"; ctx.beginPath(); ctx.arc(this.x,this.y,this.r,0,Math.PI*2); ctx.fill();
+    ctx.restore(); }
+}
+// ============================================================================
+// ARKA PLAN - soluk Gotham sokagi (grimsi, soluk)
+// ============================================================================
+class StreetBG {
+  constructor(){
+    this.seeds = [];
+    for (let i=0;i<60;i++) this.seeds.push([Math.random()*W, Math.random()*H,
+      Math.random()*3+1]);
+    this.lines = [];
+    for (let i=0;i<5;i++) this.lines.push([Math.random()*W, Math.random()*H,
+      Math.random()*40+20, Math.random()*Math.PI]);
+  }
+  draw(){
+    // Soluk gri zemin
+    ctx.fillStyle = "#3a3a40"; ctx.fillRect(0,0,W,H);
+    // Yol deseni (soluk tile)
+    ctx.strokeStyle = "rgba(60,60,68,0.8)"; ctx.lineWidth = 2;
+    for (let x=0; x<W; x+=70){
+      ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+    }
+    for (let y=0; y<H; y+=70){
+      ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+    }
+    // Orta yol cizgileri (soluk sari)
+    ctx.strokeStyle = "rgba(150,140,90,0.25)"; ctx.lineWidth = 3;
+    ctx.setLineDash([22,18]);
+    ctx.beginPath(); ctx.moveTo(W/2,0); ctx.lineTo(W/2,H); ctx.stroke();
+    ctx.setLineDash([]);
+    // Leke / döküntü
+    for (const [x,y,r] of this.seeds){
+      ctx.fillStyle = "rgba(50,48,52,0.5)";
+      ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+    }
+    // Vignette (kenarlar koyu)
+    const g = ctx.createRadialGradient(W/2,H/2, H*0.3, W/2,H/2, H*0.75);
+    g.addColorStop(0,"rgba(0,0,0,0)");
+    g.addColorStop(1,"rgba(0,0,0,0.55)");
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  }
+}
+const game = {
+  state:"menu", bg:new StreetBG(),
+  player:null, enemies:[], bullets:[], ebullets:[], particles:[],
+  score:0, time:0, spawnT:0, wave:1, best:0,
+
+  init(){
+    this.player = new Batman(W/2, H/2);
+    this.enemies=[]; this.bullets=[]; this.ebullets=[]; this.particles=[];
+    this.score=0; this.time=0; this.spawnT=0; this.wave=1; this.state="play";
+  },
+  toggleMenu(){
+    if (this.state==="play") this.state="menu";
+    else if (this.state==="menu") this.state="play";
+  },
+  spawnEnemy(){
+    // Ekran kenarindan dog
+    const side = Math.floor(Math.random()*4);
+    let x,y;
+    if (side===0){ x=-20; y=Math.random()*H; }
+    else if (side===1){ x=W+20; y=Math.random()*H; }
+    else if (side===2){ x=Math.random()*W; y=-20; }
+    else { x=Math.random()*W; y=H+20; }
+    // Joker daha sik, Harley daha az ama daha hizli
+    const isHarley = Math.random() < 0.35 + this.wave*0.03;
+    this.enemies.push(isHarley ? new Harley(x,y) : new Joker(x,y));
+  },
+  update(){
+    this.time++;
+    if (this.state!=="play"){
+      if (this.state!=="dead" && (keys["Space"]||keys["Enter"]||mouse.down)){
+        if (this.state==="menu"||this.state==="gameover") this.init();
+      }
+      if (this.state==="gameover" && (keys["Space"]||keys["Enter"])) this.init();
+      return;
+    }
+    // Öldü mü?
+    if (!this.player.alive){ this.state="gameover";
+      if (this.score>this.best) this.best=this.score; return; }
+    // Spawn
+    this.spawnT++;
+    const interval = Math.max(28, SPAWN_INTERVAL - this.wave*4);
+    if (this.spawnT>=interval){ this.spawnEnemy(); this.spawnT=0; }
+    // Wave artisi (her 600 frame)
+    if (this.time % 600 === 0) this.wave++;
+    // Player
+    this.player.update();
+    // Düsmanlar
+    for (const e of this.enemies){
+      e.update(this.player);
+      // Joker bazen ates eder
+      if (e.type==="joker" && Math.random()<0.004+this.wave*0.0008){
+        this.ebullets.push(new EnemyBullet(e.x, e.y, ang(e,this.player)));
+      }
+      // Carpti mi?
+      if (dist(e.x,e.y,this.player.x,this.player.y) < e.r+this.player.r-4){
+        this.player.hurt();
+        e.hp=0; e.dead=true;
+        this.burst(e.x,e.y, e.type==="joker" ? "#6a3a8a" : "#c0283a");
+      }
+    }
+    // Oyuncu mermileri -> düsmanlar
+    for (const b of this.bullets){
+      b.update();
+      for (const e of this.enemies){
+        if (!e.dead && dist(b.x,b.y,e.x,e.y) < e.r+b.r){
+          e.hp--; e.hitT=8; b.dead=true;
+          if (e.hp<=0){
+            e.dead=true;
+            this.score += e.type==="joker" ? 10 : 15;
+            this.burst(e.x,e.y, e.type==="joker" ? "#3aaa4a" : "#e840b0");
+          } else this.burst(b.x,b.y,"#fff", 5);
+          break;
+        }
+      }
+    }
+    // Düsman mermileri -> player
+    for (const b of this.ebullets){
+      b.update();
+      if (dist(b.x,b.y,this.player.x,this.player.y) < b.r+this.player.r-3){
+        b.dead=true; this.player.hurt();
+        this.burst(b.x,b.y,"#e840b0",6);
+      }
+    }
+    // Particles
+    for (const p of this.particles) p.update();
+    // Temizlik
+    this.enemies = this.enemies.filter(e=>!e.dead);
+    this.bullets = this.bullets.filter(b=>!b.dead);
+    this.ebullets = this.ebullets.filter(b=>!b.dead);
+    this.particles = this.particles.filter(p=>p.life>0);
+  },
+  burst(x,y,col,n=12){
+    for (let i=0;i<n;i++) this.particles.push(new Particle(x,y,col));
+  },
+  render(){
+    this.bg.draw();
+    // Mermiler (arkada)
+    for (const b of this.bullets) b.draw();
+    for (const b of this.ebullets) b.draw();
+    // Düsmanlar
+    for (const e of this.enemies) e.draw(this.time);
+    // Player
+    if (this.player && this.state==="play") this.player.draw(this.time);
+    // Particles
+    for (const p of this.particles) p.draw();
+    // Nişan hatti (fareye dogru ince cizgi)
+    if (this.state==="play" && this.player && this.player.alive){
+      ctx.strokeStyle = "rgba(150,180,200,0.12)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(this.player.x, this.player.y);
+      ctx.lineTo(mouse.x, mouse.y); ctx.stroke();
+      // Nişan gosterge
+      ctx.strokeStyle = "rgba(200,60,60,0.7)"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 9, 0, Math.PI*2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(mouse.x-12, mouse.y); ctx.lineTo(mouse.x-5, mouse.y);
+      ctx.moveTo(mouse.x+5, mouse.y); ctx.lineTo(mouse.x+12, mouse.y);
+      ctx.moveTo(mouse.x, mouse.y-12); ctx.lineTo(mouse.x, mouse.y-5);
+      ctx.moveTo(mouse.x, mouse.y+5); ctx.lineTo(mouse.x, mouse.y+12); ctx.stroke();
+    }
+    if (this.state==="play") this.drawHUD();
+    if (this.state==="menu") this.drawMenu();
+    if (this.state==="gameover") this.drawGameOver();
+  },
+
+  drawHUD(){
+    const p = this.player;
+    // Can barı
+    ctx.fillStyle="rgba(0,0,0,0.5)"; ctx.fillRect(12,12,170,28);
+    ctx.fillStyle="#222"; ctx.fillRect(20,20,140,12);
+    for (let i=0;i<p.maxHp;i++){
+      ctx.fillStyle = i<p.hp ? "#c0392b" : "#3a2222";
+      ctx.fillRect(22+i*27, 21, 24, 10);
+    }
+    ctx.fillStyle="#e8c44a"; ctx.font="bold 14px Verdana";
+    ctx.fillText("CAN", 20, 50);
+    // Skor
+    ctx.fillStyle="rgba(0,0,0,0.5)"; ctx.fillRect(W-150,12,138,44);
+    ctx.fillStyle="#e8c44a"; ctx.font="bold 20px Verdana";
+    ctx.fillText("SKOR: "+this.score, W-142, 30);
+    ctx.fillStyle="#9ad7ff"; ctx.font="12px Verdana";
+    ctx.fillText("Dalga: "+this.wave+"  En iyi: "+this.best, W-142, 48);
+    // Seri ates gostergesi
+    const barX = W/2-90, barY = H-40;
+    ctx.fillStyle="rgba(0,0,0,0.5)"; ctx.fillRect(barX-6, barY-6, 192, 28);
+    ctx.fillStyle="#444"; ctx.fillRect(barX, barY, 180, 16);
+    if (p.rapidT>0){
+      const f = p.rapidT/RAPID_DURATION;
+      ctx.fillStyle="#ffcc44"; ctx.fillRect(barX, barY, 180*f, 16);
+      ctx.fillStyle="#fff"; ctx.font="bold 11px Verdana"; ctx.textAlign="center";
+      ctx.fillText("SERI ATES! "+Math.ceil(p.rapidT/60)+"sn", W/2, barY+12);
+      ctx.textAlign="left";
+    } else if (p.rapidRecharge>0){
+      const f = 1 - p.rapidRecharge/RAPID_RECHARGE;
+      ctx.fillStyle="#3a5a8a"; ctx.fillRect(barX, barY, 180*f, 16);
+      ctx.fillStyle="#9ad7ff"; ctx.font="bold 11px Verdana"; ctx.textAlign="center";
+      ctx.fillText("Hazirlaniyor... "+Math.ceil(p.rapidRecharge/60)+"sn", W/2, barY+12);
+      ctx.textAlign="left";
+    } else {
+      ctx.fillStyle="#2a4a2a"; ctx.fillRect(barX, barY, 180, 16);
+      ctx.fillStyle="#5ed46e"; ctx.font="bold 11px Verdana"; ctx.textAlign="center";
+      ctx.fillText("[SPACE] SERI ATES HAZIR", W/2, barY+12);
+      ctx.textAlign="left";
+    }
+  },
+
+  drawMenu(){
+    ctx.fillStyle="rgba(8,8,12,0.8)"; ctx.fillRect(0,0,W,H);
+    ctx.textAlign="center";
+    // Batman logo (yarasa)
+    ctx.fillStyle="#e8c44a";
+    const bx=W/2, by=H/2-130;
+    ctx.beginPath();
+    ctx.moveTo(bx,by-8); ctx.lineTo(bx-26,by-20); ctx.lineTo(bx-18,by-4);
+    ctx.lineTo(bx-30,by+6); ctx.lineTo(bx-12,by+4); ctx.lineTo(bx-6,by+14);
+    ctx.lineTo(bx,by+6); ctx.lineTo(bx+6,by+14); ctx.lineTo(bx+12,by+4);
+    ctx.lineTo(bx+30,by+6); ctx.lineTo(bx+18,by-4); ctx.lineTo(bx+26,by-20);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle="#e8e8ee"; ctx.font="bold 52px Verdana";
+    ctx.fillText("BATMAN", W/2, H/2-40);
+    ctx.fillStyle="#9aa"; ctx.font="20px Verdana";
+    ctx.fillText("GOTHAM KUSATMASI", W/2, H/2-10);
+    ctx.fillStyle="#bdb"; ctx.font="15px Verdana";
+    ctx.fillText("Joker ve Harley Quinn'in ordusu üzerlerine geliyor.", W/2, H/2+24);
+    ctx.fillText("Hepsini durdur ve Gotham'i koru!", W/2, H/2+46);
+    const blink=0.5+0.5*Math.sin(this.time*0.05);
+    ctx.fillStyle=`rgba(232,196,74,${blink})`;
+    ctx.font="bold 20px Verdana";
+    ctx.fillText("[SPACE / TIKLA] basla", W/2, H/2+96);
+    ctx.fillStyle="#7b7264"; ctx.font="13px Verdana";
+    ctx.fillText("WASD hareket - FARE/L ates - SPACE seri ates(3sn) - ESC menu", W/2, H/2+130);
+    ctx.textAlign="left";
+  },
+
+  drawGameOver(){
+    ctx.fillStyle="rgba(8,8,12,0.82)"; ctx.fillRect(0,0,W,H);
+    ctx.textAlign="center";
+    ctx.fillStyle="#c0392b"; ctx.font="bold 48px Verdana";
+    ctx.fillText("YAKALANDIN...", W/2, H/2-60);
+    ctx.fillStyle="#e8e8ee"; ctx.font="22px Verdana";
+    ctx.fillText("Joker seni alt etti!", W/2, H/2-20);
+    ctx.fillStyle="#e8c44a"; ctx.font="bold 28px Verdana";
+    ctx.fillText("Skor: "+this.score, W/2, H/2+24);
+    ctx.fillStyle="#9ad7ff"; ctx.font="16px Verdana";
+    ctx.fillText("En iyi: "+this.best+"  -  Ulasilan dalga: "+this.wave, W/2, H/2+52);
+    const blink=0.5+0.5*Math.sin(this.time*0.05);
+    ctx.fillStyle=`rgba(232,196,74,${blink})`;
+    ctx.font="bold 20px Verdana";
+    ctx.fillText("[SPACE] tekrar dene", W/2, H/2+104);
+    ctx.textAlign="left";
+  }
+};
+
+game.init();
+game.state = "menu";
+function loop(){
+  game.update();
+  game.render();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+
+</script>
+</body>
+</html>
